@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="bn">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>EU/US Master Store Station</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div>
+      <h1>EU / US Master Store Station</h1>
+      <p class="muted">Shopify প্রিভিউ, Amazon রেফারেন্স ও কমিশন ট্র্যাকার</p>
+    </div>
+    <div class="controls">
+      <label>বাজার
+        <select id="regionSelect">
+          <option value="US">🇺🇸 United States (USD)</option>
+          <option value="EU">🇪🇺 Europe (EUR)</option>
+        </select>
+      </label>
+      <label>১ EUR = কত USD
+        <input id="fxInput" type="number" min="0.01" step="0.0001" />
+      </label>
+    </div>
+  </header>
+
+  <p id="serverStatus" class="status" role="status"></p>
+
+  <section class="hero">
+    <div>
+      <h2>দৈনন্দিন পণ্যের ক্রস-বর্ডার ক্যাটালগ</h2>
+      <p>প্রতিটি আইটেমের সোর্স, আনুমানিক কমিশন ও অনুমোদনের লগ এখান থেকে ট্র্যাক করুন।</p>
+      <p class="muted">As an Amazon Associate I earn from qualifying purchases.</p>
+    </div>
+    <img src="assets/hero.png" alt="দৈনন্দিন পণ্যের ব্যানার" onerror="this.remove()" />
+  </section>
+
+  <main>
+    <div class="shop">
+      <section aria-label="ক্যাটালগ"><div id="catalogGrid" class="grid"></div></section>
+
+      <aside class="panel cart">
+        <h2>কার্ট</h2>
+        <div id="cartItems"></div>
+        <p class="total">মোট <strong id="cartTotal"></strong></p>
+        <button id="logCartBtn" type="button">অর্ডার লগ করুন</button>
+        <p class="muted small">এখানে কোনো পেমেন্ট নেওয়া হয় না। অর্ডার “অপেক্ষমাণ” হিসেবে জমা হয়।</p>
+      </aside>
+    </div>
+
+    <section class="panel">
+      <h2>কমিশন ও মার্জিন সিমুলেটর</h2>
+      <p class="muted small">সব সংখ্যা উদাহরণ। আপনার সাপ্লায়ার, কুরিয়ার ও কর পরামর্শকের আসল সংখ্যা বসান।</p>
+      <div class="sim">
+        <form id="simForm" class="fields">
+          <label>পণ্য <select name="sku" id="simSku"></select></label>
+          <label>বিক্রয়মূল্য <input name="price" type="number" min="0" step="0.01" /></label>
+          <label>পণ্যের খরচ <input name="cost" type="number" min="0" step="0.01" /></label>
+          <label>শিপিং <input name="shipping" type="number" min="0" step="0.01" /></label>
+          <label>শুল্ক (টাকার অঙ্কে) <input name="duty" type="number" min="0" step="0.01" /></label>
+          <label><span id="taxLabel"></span> <input name="tax" type="number" min="0" step="0.1" /></label>
+          <label>পেমেন্ট ফি % <input name="feePct" type="number" min="0" step="0.1" /></label>
+          <label>পেমেন্ট ফি (ফিক্সড) <input name="feeFixed" type="number" min="0" step="0.01" /></label>
+          <label>রিটার্ন রিজার্ভ % <input name="returns" type="number" min="0" step="0.1" /></label>
+          <label>বিজ্ঞাপন খরচ / অর্ডার <input name="ads" type="number" min="0" step="0.01" /></label>
+        </form>
+        <dl id="simResult" class="result" aria-live="polite"></dl>
+      </div>
+    </section>
+
+    <section class="panel">
+      <div class="panel-head">
+        <h2>অর্ডার ও কমিশন লগ</h2>
+        <div class="controls">
+          <button id="exportCsvBtn" class="ghost" type="button">CSV এক্সপোর্ট</button>
+          <button id="exportJsonBtn" class="ghost" type="button">JSON এক্সপোর্ট</button>
+        </div>
+      </div>
+      <div id="summaryBar" class="summary"></div>
+      <div class="table-wrap">
+        <table>
+          <thead>
+            <tr><th>সময়</th><th>SKU</th><th>চ্যানেল</th><th>বাজার</th><th class="num">গ্রস</th><th class="num">আনু. কমিশন</th><th>অবস্থা</th></tr>
+          </thead>
+          <tbody id="logRows"></tbody>
+        </table>
+      </div>
+    </section>
+  </main>
+
+  <dialog id="approvalDialog">
+    <form method="dialog">
+      <h2>অনুমোদনের আগে যাচাই করুন</h2>
+      <p id="approvalTarget" class="muted"></p>
+      <label class="check"><input type="checkbox" required /> Shopify বা Amazon রিপোর্টে এই বিক্রি নিজে দেখেছি</label>
+      <label class="check"><input type="checkbox" required /> মূল্য, কর ও শুল্কের হিসাব মিলিয়েছি</label>
+      <label class="check"><input type="checkbox" required /> পণ্যে ট্রেডমার্ক বা দাবি নিয়ে সমস্যা নেই</label>
+      <div class="controls">
+        <button value="approved">অনুমোদন করুন</button>
+        <button value="" class="ghost" formnovalidate>ফিরে যান</button>
+      </div>
+    </form>
+  </dialog>
+
+  <script src="app.js"></script>
+</body>
+</html>
