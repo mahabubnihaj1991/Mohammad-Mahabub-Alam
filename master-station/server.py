@@ -4,12 +4,15 @@ Run:  python server.py        (Python 3.8+, no extra packages)
 Binds to 127.0.0.1 only. Never logs in anywhere, charges cards, or sends payouts.
 """
 import base64
+import csv
 import hashlib
 import hmac
+import io
 import json
 import math
 import os
 import posixpath
+import re
 import threading
 import uuid
 from datetime import datetime, timezone
@@ -17,7 +20,9 @@ from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import unquote, urlsplit
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-LOG_FILE = os.path.join(BASE_DIR, "orders_log.jsonl")
+LOG_FILE = os.path.join(BASE_DIR, "orders_log.jsonl")  # source of truth, append-only
+CSV_FILE = os.path.join(BASE_DIR, "order_log.csv")  # readable copy, rewritten after each change
+IMAGE_TYPES = (".png", ".jpg", ".jpeg", ".webp", ".gif")
 PORT = int(os.environ.get("STATION_PORT", "8080"))
 WEBHOOK_SECRET = os.environ.get("SHOPIFY_WEBHOOK_SECRET", "")
 MAX_BODY = 1_000_000
@@ -31,6 +36,175 @@ LOCK = threading.Lock()
 
 class BadRequest(ValueError):
     pass
+
+
+# ---- products ----
+def products_dir():
+    """Nearest "products" folder holding products.json, looking here and up to 4 levels above."""
+    if os.environ.get("STATION_PRODUCTS_DIR"):
+        return os.path.abspath(os.environ["STATION_PRODUCTS_DIR"])
+    folder = BASE_DIR
+    for _ in range(5):
+        candidate = os.path.join(folder, "products")
+        if os.path.isfile(os.path.join(candidate, "products.json")):
+            return candidate
+        folder = os.path.dirname(folder)
+    return os.path.join(BASE_DIR, "products")
+
+
+def find_image(folder, wanted):
+    """Exact file name first, then any image with the same name before its first dot."""
+    try:
+        images = sorted(n for n in os.listdir(folder) if n.lower().endswith(IMAGE_TYPES))
+    except OSError:
+        return None
+    name = os.path.basename(str(wanted or "").replace("\\", "/"))
+    if not name:
+        return None
+    for image in images:
+        if image.lower() == name.lower():
+            return image
+    stem = name.split(".")[0].lower()
+    return next((i for i in images if i.split(".")[0].lower() == stem), None)
+
+
+def percent(value, name):
+    result = number(value, name)
+    if result >= 100:
+        raise BadRequest(f"{name} must be below 100")
+    return result
+
+
+def mode_c_costs(p, price):
+    """Fee is charged on the selling price, so it is recalculated for each price."""
+    fee = price * p["payment_fee_pct"] / 100 + p["payment_fee_fixed_usd"]
+    total = p["supplier_cost_usd"] + p["shipping_cost_usd"] + fee
+    return fee, total, price - total
+
+
+def load_product(raw, position, folder):
+    if not isinstance(raw, dict):
+        raise BadRequest("each product must be an object { }")
+    mode = str(raw.get("mode", "")).strip().upper()
+    if mode not in ("A", "B", "C"):
+        raise BadRequest("mode must be A, B or C")
+    name = text(raw.get("product_name"), "")
+    if not name:
+        raise BadRequest("product_name is empty")
+    p = {
+        "id": text(raw.get("id"), f"product-{position}", 60),
+        "mode": mode,
+        "product_name": name,
+        "sample": raw.get("sample") is True,
+        "image": find_image(folder, raw.get("image_path") or raw.get("id") or f"product-{position}"),
+        "warnings": [],
+    }
+    if mode == "C":
+        for field, default in (
+            ("supplier_cost_usd", None), ("shipping_cost_usd", None), ("payment_fee_fixed_usd", 0.30)
+        ):
+            p[field] = number(raw.get(field, default), field)
+        p["payment_fee_pct"] = percent(raw.get("payment_fee_pct", 2.9), "payment_fee_pct")
+        p["target_margin_pct"] = percent(raw.get("target_margin_pct", 25), "target_margin_pct")
+        keep = 1 - (p["target_margin_pct"] + p["payment_fee_pct"]) / 100
+        if keep <= 0:
+            raise BadRequest("target_margin_pct + payment_fee_pct must be below 100")
+        # Same as total_cost / (1 - target), solved for a fee that depends on the price.
+        base = p["supplier_cost_usd"] + p["shipping_cost_usd"] + p["payment_fee_fixed_usd"]
+        p["recommended_price_usd"] = math.ceil(base / keep * 100 - 1e-6) / 100
+        price = number(raw.get("selling_price_usd"), "selling_price_usd", False)
+        p["price_usd"] = price or p["recommended_price_usd"]
+        fee, total, net = mode_c_costs(p, p["price_usd"])
+        p["fee_usd"], p["total_cost_usd"] = round(fee, 2), round(total, 2)
+        p["income_usd"] = round(net, 2)
+        p["margin_pct"] = round(net / p["price_usd"] * 100, 1) if p["price_usd"] else 0
+        return p
+
+    price_field = "amazon_price_usd" if mode == "A" else "selling_price_usd"
+    url_field = "affiliate_url" if mode == "A" else "referral_url"
+    pct_field = "estimated_commission_pct" if mode == "A" else "commission_pct"
+    p["price_usd"] = number(raw.get(price_field), price_field)
+    p["commission_pct"] = percent(raw.get(pct_field, 3 if mode == "A" else None), pct_field)
+    p["income_usd"] = round(p["price_usd"] * p["commission_pct"] / 100, 2)
+    p["url"] = str(raw.get(url_field) or "").strip()
+    if mode == "B":
+        p["brand_name"] = text(raw.get("brand_name"), "")
+        p["discount_code"] = text(raw.get("discount_code"), "", 60)
+    if p["url"]:
+        parts = urlsplit(p["url"])
+        host = (parts.hostname or "").lower()
+        if parts.scheme != "https" or not host:
+            raise BadRequest(f"{url_field} must start with https://")
+        if mode == "A":
+            short = host in ("amzn.to", "a.co")
+            if not short and not re.search(r"(^|\.)amazon\.(com|[a-z]{2}|com?\.[a-z]{2})$", host):
+                raise BadRequest("affiliate_url must be an Amazon link")
+            if not short and not re.search(r"(^|&)tag=[^&]+", parts.query):
+                p["warnings"].append("লিংকে tag= নেই, তাই কমিশন নাও আসতে পারে")
+    return p
+
+
+def load_products():
+    folder = products_dir()
+    path = os.path.join(folder, "products.json")
+    try:
+        with open(path, encoding="utf-8-sig") as f:  # Notepad may add a BOM
+            data = json.load(f)
+        items = data["products"]
+        if not isinstance(items, list):
+            raise TypeError
+    except FileNotFoundError:
+        return [], [f"ফাইল নেই: {path}"]
+    except json.JSONDecodeError as e:
+        return [], [f"products.json-এর {e.lineno} নম্বর লাইনের কাছে লেখার ভুল আছে ({e.msg})"]
+    except (KeyError, TypeError):
+        return [], ['products.json-এ "products": [ ... ] তালিকা নেই']
+    except (OSError, UnicodeDecodeError) as e:
+        return [], [f"products.json পড়া যায়নি: {e}"]
+    products, errors, seen = [], [], set()
+    for position, raw in enumerate(items, 1):
+        try:
+            product = load_product(raw, position, folder)
+            if product["id"] in seen:
+                raise BadRequest(f"duplicate id {product['id']}")
+            seen.add(product["id"])
+            products.append(product)
+        except BadRequest as e:
+            errors.append(f"{position} নম্বর পণ্য বাদ পড়েছে: {e}")
+    return products, errors
+
+
+def real_product(product_id):
+    product = next((p for p in load_products()[0] if p["id"] == product_id), None)
+    if not product:
+        raise BadRequest("product_id not found in products.json")
+    if product["sample"]:
+        raise BadRequest("sample products cannot be logged")
+    return product
+
+
+def csv_text(header, rows):
+    def safe(value):  # stop Excel from running a text cell as a formula
+        return "'" + value if isinstance(value, str) and re.match(r"[=+\-@\t\r]", value) else value
+
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\r\n")
+    writer.writerow(header)
+    writer.writerows([safe(v) for v in row] for row in rows)
+    return out.getvalue()
+
+
+def shopify_csv():
+    """Draft-only import file. Only Mode C items: A and B are sold by someone else."""
+    items = [p for p in load_products()[0] if p["mode"] == "C"]
+    items = [p for p in items if not p["sample"]] or items
+    header = ["Title", "URL handle", "Published on online store", "Status", "SKU",
+              "Option1 name", "Option1 value", "Price", "Cost per item"]
+    return csv_text(header, [
+        [p["product_name"], re.sub(r"[^a-z0-9]+", "-", p["id"].lower()).strip("-"), "false", "draft",
+         p["id"], "Title", "Default Title", f"{p['price_usd']:.2f}", f"{p['supplier_cost_usd']:.2f}"]
+        for p in items
+    ])
 
 
 def now():
@@ -87,9 +261,29 @@ def read_orders():
     return orders
 
 
+LOG_COLUMNS = ["type", "id", "timestamp", "mode", "channel", "sku", "qty", "region", "currency",
+               "gross", "est_income_usd", "status", "decided_at"]
+
+
+def order_log_csv():
+    orders = read_orders()
+    rows = []
+    for event in read_events():
+        if event.get("type") == "order" and event["id"] in orders:
+            rows.append(orders.pop(event["id"]))
+        elif event.get("type") == "click":
+            rows.append(event)
+    return csv_text(LOG_COLUMNS, [[row.get(c, "") for c in LOG_COLUMNS] for row in rows])
+
+
 def append_event(event):
     with open(LOG_FILE, "a", encoding="utf-8") as f:
         f.write(json.dumps(event, ensure_ascii=False) + "\n")
+    try:
+        with open(CSV_FILE, "w", encoding="utf-8-sig", newline="") as f:
+            f.write(order_log_csv())
+    except OSError:  # open in Excel: nothing is lost, the next change rewrites it
+        print("WARNING: order_log.csv is open in another program and was not updated")
 
 
 def save_order(record):
@@ -100,6 +294,64 @@ def save_order(record):
             return existing, False
         append_event(record)
         return dict(record, status="pending"), True
+
+
+def order_from_product(p):
+    """Figures come from products.json on disk, not from the browser."""
+    product = real_product(p.get("product_id"))
+    region = text(p.get("region"), "US")
+    if region not in REGIONS:
+        raise BadRequest("region must be US, EU or OTHER")
+    qty = number(p.get("qty", 1), "qty")
+    if qty < 1 or qty != int(qty):
+        raise BadRequest("qty must be a whole number of 1 or more")
+    price = number(p.get("unit_price_usd"), "unit_price_usd", False)
+    price = product["price_usd"] if price is None else price
+    if product["mode"] == "C":
+        income = mode_c_costs(product, price)[2]
+    else:
+        income = price * product["commission_pct"] / 100
+    gross = round(price * qty, 2)
+    return {
+        "type": "order",
+        "id": text(p.get("id"), uuid.uuid4(), 80),
+        "timestamp": now(),
+        "mode": product["mode"],
+        "channel": {"A": "amazon_affiliate", "B": "brand_partner", "C": "direct_order"}[product["mode"]],
+        "sku": product["id"],
+        "qty": int(qty),
+        "region": region,
+        "currency": "USD",
+        "gross": gross,
+        "gross_usd": gross,
+        "est_income_usd": round(income * qty, 2),
+    }
+
+
+def click_event(p):
+    product = real_product(p.get("product_id"))
+    if product["mode"] == "C":
+        raise BadRequest("Mode C products have no outbound link")
+    count = number(p.get("count", 1), "count")
+    if not 1 <= count <= 100000 or count != int(count):
+        raise BadRequest("count must be a whole number from 1 to 100000")
+    return {
+        "type": "click",
+        "id": str(uuid.uuid4()),
+        "timestamp": now(),
+        "mode": product["mode"],
+        "channel": "manual_click" if p.get("manual") is True else "station_click",
+        "sku": product["id"],
+        "qty": int(count),
+    }
+
+
+def click_totals():
+    totals = {}
+    for event in read_events():
+        if event.get("type") == "click":
+            totals[event["sku"]] = totals.get(event["sku"], 0) + event["qty"]
+    return totals
 
 
 def order_from_station(p):
@@ -127,7 +379,7 @@ def order_from_station(p):
         "est_commission": comm,
         "fx_eur_usd": fx,
         "gross_usd": to_usd(gross, currency, fx),
-        "est_commission_usd": to_usd(comm, currency, fx),
+        "est_income_usd": to_usd(comm, currency, fx),
     }
 
 
@@ -152,7 +404,7 @@ def order_from_shopify(p):
         "est_commission": None,
         "fx_eur_usd": None,
         "gross_usd": to_usd(gross, currency, None),
-        "est_commission_usd": None,
+        "est_income_usd": None,
     }
 
 
@@ -184,10 +436,22 @@ class StationHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         if not self._is_local():
             return self._send_json(403, {"error": "Local access only"})
-        if urlsplit(self.path).path == "/api/orders":
+        path = urlsplit(self.path).path
+        if path == "/api/orders":
             with LOCK:
-                orders = list(read_orders().values())
-            return self._send_json(200, {"orders": orders})
+                orders, clicks = list(read_orders().values()), click_totals()
+            return self._send_json(200, {"orders": orders, "clicks": clicks})
+        if path == "/api/products":
+            products, errors = load_products()
+            return self._send_json(
+                200, {"products": products, "errors": errors, "folder": products_dir()}
+            )
+        if path == "/api/order_log.csv":
+            with LOCK:
+                content = order_log_csv()
+            return self._send_file(content, "order_log.csv")
+        if path == "/api/shopify_draft_products.csv":
+            return self._send_file(shopify_csv(), "shopify_draft_products.csv")
         super().do_GET()
 
     def do_HEAD(self):
@@ -198,11 +462,25 @@ class StationHandler(SimpleHTTPRequestHandler):
     def send_head(self):
         # Allowlist: the order log, source files and .git are never served.
         path = posixpath.normpath(unquote(urlsplit(self.path).path))
+        if re.fullmatch(r"/products/[^/\\:]+", path) and path.lower().endswith(IMAGE_TYPES):
+            return self._open_image(os.path.join(products_dir(), path.split("/")[-1]))
         asset = path.startswith("/assets/") and "\\" not in path and "/." not in path
         if path not in PUBLIC_FILES and not asset:
             self.send_error(404)
             return None
         return super().send_head()
+
+    def _open_image(self, path):
+        try:
+            f = open(path, "rb")
+        except OSError:
+            self.send_error(404)
+            return None
+        self.send_response(200)
+        self.send_header("Content-Type", self.guess_type(path))
+        self.send_header("Content-Length", str(os.fstat(f.fileno()).st_size))
+        self.end_headers()
+        return f
 
     def list_directory(self, path):
         self.send_error(404)
@@ -237,7 +515,12 @@ class StationHandler(SimpleHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise BadRequest("JSON object expected")
             if path == "/api/log-order":
-                record, created = save_order(order_from_station(payload))
+                build = order_from_product if "product_id" in payload else order_from_station
+                record, created = save_order(build(payload))
+            elif path == "/api/click":
+                record, created = click_event(payload), True
+                with LOCK:
+                    append_event(record)
             elif path == "/api/webhook/shopify":
                 record, created = save_order(order_from_shopify(payload))
             elif path == "/api/decision":
@@ -265,6 +548,15 @@ class StationHandler(SimpleHTTPRequestHandler):
         order.update(status=status, decided_at=event["timestamp"])
         self._send_json(200, {"status": "saved", "record": order})
 
+    def _send_file(self, content, name):
+        body = content.encode("utf-8-sig" if name == "order_log.csv" else "utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/csv; charset=utf-8")
+        self.send_header("Content-Disposition", f'attachment; filename="{name}"')
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _send_json(self, code, data):
         body = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
@@ -277,6 +569,7 @@ class StationHandler(SimpleHTTPRequestHandler):
 
 if __name__ == "__main__":
     print(f"Master Station running at http://localhost:{PORT}  (Ctrl+C to stop)", flush=True)
+    print(f"Products folder: {products_dir()}", flush=True)
     print(f"Shopify webhook: {'ON' if WEBHOOK_SECRET else 'OFF (no secret set)'}", flush=True)
     try:
         ThreadingHTTPServer(("127.0.0.1", PORT), StationHandler).serve_forever()

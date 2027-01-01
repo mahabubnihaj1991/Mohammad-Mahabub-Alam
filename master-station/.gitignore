@@ -1,5 +1,6 @@
 # ব্যবসার অর্ডার ডেটা কখনো GitHub-এ যাবে না
 orders_log.jsonl
+order_log.csv
 station_orders*.csv
 station_orders*.json
 .env
