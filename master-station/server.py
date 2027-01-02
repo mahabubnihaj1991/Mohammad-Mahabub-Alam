@@ -136,7 +136,8 @@ def load_product(raw, position, folder):
         if parts.scheme != "https" or not host:
             raise BadRequest(f"{url_field} must start with https://")
         if mode == "A":
-            short = host in ("amzn.to", "a.co")
+            # Short links hide their tag. Only Amazon can register names under .amazon.
+            short = host in ("amzn.to", "a.co") or host.endswith(".amazon")
             if not short and not re.search(r"(^|\.)amazon\.(com|[a-z]{2}|com?\.[a-z]{2})$", host):
                 raise BadRequest("affiliate_url must be an Amazon link")
             if not short and not re.search(r"(^|&)tag=[^&]+", parts.query):
