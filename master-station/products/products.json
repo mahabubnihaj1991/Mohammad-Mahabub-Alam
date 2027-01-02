@@ -1,0 +1,40 @@
+{
+  "নিয়ম": "আসল তথ্য বসিয়ে sample: false করুন। সব দাম USD। ছবির নাম image_path-এ দিন; ছবি এই ফোল্ডারেই রাখুন। নতুন পণ্যের জন্য একটি { } অংশ কপি করে নতুন id দিন।",
+  "products": [
+    {
+      "id": "sample-amazon",
+      "mode": "A",
+      "sample": true,
+      "product_name": "নমুনা A: Amazon পণ্যের নাম",
+      "image_path": "product-2.png",
+      "amazon_price_usd": 29.00,
+      "affiliate_url": "",
+      "estimated_commission_pct": 3
+    },
+    {
+      "id": "sample-brand",
+      "mode": "B",
+      "sample": true,
+      "product_name": "নমুনা B: ব্র্যান্ডের পণ্যের নাম",
+      "brand_name": "ব্র্যান্ডের নাম",
+      "image_path": "product-3.png",
+      "selling_price_usd": 40.00,
+      "referral_url": "",
+      "discount_code": "",
+      "commission_pct": 10
+    },
+    {
+      "id": "sample-direct",
+      "mode": "C",
+      "sample": true,
+      "product_name": "নমুনা C: সাপ্লায়ারের পণ্যের নাম",
+      "image_path": "product-1.png",
+      "supplier_cost_usd": 10.00,
+      "shipping_cost_usd": 5.00,
+      "payment_fee_pct": 2.9,
+      "payment_fee_fixed_usd": 0.30,
+      "target_margin_pct": 25,
+      "selling_price_usd": null
+    }
+  ]
+}
